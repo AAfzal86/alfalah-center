@@ -17,6 +17,15 @@ export const OFFICIAL_PRAYER_BOARD = "https://www.alfalahcenter.ca/";
 export const TZ = "America/Edmonton";
 export const REVALIDATE_SECONDS = 600; // 10 minutes
 
+/**
+ * Names this website in NizamOS's request logs (the `src` query value and the
+ * User-Agent), so repeated reads can be traced to the site that made them.
+ * The widget ignores unknown query values, so the prayer data is unchanged.
+ */
+export const SITE_ID = "alfalah-center";
+const SOURCE_FETCH_URL = `${PRAYER_SOURCE_URL}&src=${SITE_ID}`;
+const SOURCE_USER_AGENT = `AlfalahCenter-website/1.1 (+prayer card; src=${SITE_ID})`;
+
 export const prayerMeta = {
   sourceLabel: "NizamOS",
   sourceFull: "NizamOS Mosque TV",
@@ -174,80 +183,136 @@ function cleanJumuah(v: unknown): Jumuah[] {
     .filter((j) => j.iqamahTime || j.khutbahTime);
 }
 
-export async function getPrayerData(): Promise<PrayerResult> {
-  const fetchedAt = new Date().toISOString();
-  try {
-    const res = await fetch(PRAYER_SOURCE_URL, {
-      next: { revalidate: REVALIDATE_SECONDS },
-      headers: {
-        "User-Agent": "AlfalahCenter-website/1.0 (+prayer card)",
-      },
-    });
-    if (!res.ok) {
-      return { ok: false, reason: `Source returned ${res.status}`, fetchedAt };
-    }
-    const p = extractPayload(await res.text());
-    if (!p) {
-      return {
-        ok: false,
-        reason: "Prayer data not found on the display page",
-        fetchedAt,
-      };
-    }
-    if (p.timezone && p.timezone !== TZ) {
-      return { ok: false, reason: "Unexpected timezone", fetchedAt };
-    }
-    const srcDate = String(p.localDate ?? "");
-    const today = cleanList(p.today);
-    const tomorrow = cleanList(p.tomorrow);
-    const ss = (p.sunriseSunset ?? {}) as {
-      today?: { sunriseTime?: string; sunsetTime?: string };
-      tomorrow?: { sunriseTime?: string; sunsetTime?: string };
-    };
-    const now = edmontonDate();
-    const jumuah = cleanJumuah(p.jumuah);
-    const base = {
-      ok: true as const,
-      name: String(p.organizationName ?? "Alfalah Center Edmonton"),
-      jumuahDate: p.jumuahDate ? String(p.jumuahDate) : null,
-      jumuah,
+/**
+ * Turn the widget page into today's prayer data. Pure, so it can be tested:
+ * `now` picks the Edmonton day, so a page read before midnight still gives the
+ * right day after midnight (the page carries tomorrow's times too).
+ */
+export function parsePrayerPage(
+  html: string,
+  now: Date,
+  fetchedAt: string,
+): PrayerResult {
+  const p = extractPayload(html);
+  if (!p) {
+    return {
+      ok: false,
+      reason: "Prayer data not found on the display page",
       fetchedAt,
     };
-    let data: PrayerData | null = null;
-    if (srcDate === now && today) {
-      data = {
-        ...base,
-        date: srcDate,
-        today,
-        tomorrow,
-        tomorrowDate: tomorrow ? addDays(srcDate, 1) : null,
-        sunrise: ss.today?.sunriseTime ?? null,
-        sunset: ss.today?.sunsetTime ?? null,
-        tomorrowSunrise: ss.tomorrow?.sunriseTime ?? null,
-        tomorrowSunset: ss.tomorrow?.sunsetTime ?? null,
-      };
-    } else if (addDays(srcDate, 1) === now && tomorrow) {
-      data = {
-        ...base,
-        date: now,
-        today: tomorrow,
-        tomorrow: null,
-        tomorrowDate: null,
-        sunrise: ss.tomorrow?.sunriseTime ?? null,
-        sunset: ss.tomorrow?.sunsetTime ?? null,
-        tomorrowSunrise: null,
-        tomorrowSunset: null,
-      };
-    }
-    if (!data) {
-      return {
-        ok: false,
-        reason: `Source date ${srcDate || "unknown"} does not match today (${now})`,
-        fetchedAt,
-      };
-    }
-    return data;
-  } catch {
-    return { ok: false, reason: "Could not reach the prayer display", fetchedAt };
   }
+  if (p.timezone && p.timezone !== TZ) {
+    return { ok: false, reason: "Unexpected timezone", fetchedAt };
+  }
+  const srcDate = String(p.localDate ?? "");
+  const today = cleanList(p.today);
+  const tomorrow = cleanList(p.tomorrow);
+  const ss = (p.sunriseSunset ?? {}) as {
+    today?: { sunriseTime?: string; sunsetTime?: string };
+    tomorrow?: { sunriseTime?: string; sunsetTime?: string };
+  };
+  const day = edmontonDate(now);
+  const jumuah = cleanJumuah(p.jumuah);
+  const base = {
+    ok: true as const,
+    name: String(p.organizationName ?? "Alfalah Center Edmonton"),
+    jumuahDate: p.jumuahDate ? String(p.jumuahDate) : null,
+    jumuah,
+    fetchedAt,
+  };
+  let data: PrayerData | null = null;
+  if (srcDate === day && today) {
+    data = {
+      ...base,
+      date: srcDate,
+      today,
+      tomorrow,
+      tomorrowDate: tomorrow ? addDays(srcDate, 1) : null,
+      sunrise: ss.today?.sunriseTime ?? null,
+      sunset: ss.today?.sunsetTime ?? null,
+      tomorrowSunrise: ss.tomorrow?.sunriseTime ?? null,
+      tomorrowSunset: ss.tomorrow?.sunsetTime ?? null,
+    };
+  } else if (addDays(srcDate, 1) === day && tomorrow) {
+    data = {
+      ...base,
+      date: day,
+      today: tomorrow,
+      tomorrow: null,
+      tomorrowDate: null,
+      sunrise: ss.tomorrow?.sunriseTime ?? null,
+      sunset: ss.tomorrow?.sunsetTime ?? null,
+      tomorrowSunrise: null,
+      tomorrowSunset: null,
+    };
+  }
+  if (!data) {
+    return {
+      ok: false,
+      reason: `Source date ${srcDate || "unknown"} does not match today (${day})`,
+      fetchedAt,
+    };
+  }
+  return data;
+}
+
+/** When NizamOS produced this page (its Date header), else now. */
+function sourceTime(res: Response, now: Date): string {
+  const t = Date.parse(res.headers.get("date") ?? "");
+  return Number.isNaN(t) || t > now.getTime() ? now.toISOString() : new Date(t).toISOString();
+}
+
+async function readSource(fresh: boolean, now: Date): Promise<PrayerResult> {
+  const res = await fetch(SOURCE_FETCH_URL, {
+    // One shared copy for every visitor and server instance of this site,
+    // kept 10 minutes (the Next.js Data Cache). `fresh` skips it.
+    ...(fresh
+      ? { cache: "no-store" as const }
+      : { next: { revalidate: REVALIDATE_SECONDS } }),
+    headers: { "User-Agent": SOURCE_USER_AGENT },
+  });
+  const fetchedAt = sourceTime(res, now);
+  if (!res.ok) {
+    return { ok: false, reason: `Source returned ${res.status}`, fetchedAt };
+  }
+  return parsePrayerPage(await res.text(), now, fetchedAt);
+}
+
+export async function getPrayerData(): Promise<PrayerResult> {
+  const now = new Date();
+  try {
+    const shared = await readSource(false, now);
+    if (shared.ok) return shared;
+    // Never keep showing a failed or out-of-date copy: read NizamOS once more.
+    console.warn(`[prayer] ${SITE_ID}: shared copy unusable (${shared.reason}); reading NizamOS directly`);
+    return await readSource(true, now);
+  } catch {
+    return {
+      ok: false,
+      reason: "Could not reach the prayer display",
+      fetchedAt: now.toISOString(),
+    };
+  }
+}
+
+/**
+ * How long Vercel's CDN may keep an /api/prayer answer: what is left of the
+ * 10 minutes since NizamOS produced the data, and never past Edmonton
+ * midnight. 0 means do not keep it.
+ */
+export function cdnSeconds(fetchedAt: string, now = new Date()): number {
+  const age = Math.floor((now.getTime() - Date.parse(fetchedAt)) / 1000);
+  if (Number.isNaN(age)) return 0;
+  const left = REVALIDATE_SECONDS - Math.max(0, age);
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TZ,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const n = (t: string) => Number(parts.find((x) => x.type === t)?.value ?? 0);
+  const toMidnight = 86400 - (n("hour") * 3600 + n("minute") * 60 + n("second"));
+  const ttl = Math.min(left, toMidnight);
+  return ttl >= 5 ? ttl : 0;
 }
